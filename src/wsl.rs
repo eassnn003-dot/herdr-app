@@ -528,7 +528,7 @@ pub fn install_core(releases: &str) -> Result<PathBuf, String> {
     let mut cmd = command("sh", None);
     cmd.args([
         "-c",
-        "script=$(curl -fsSL -- \"$1/core/install.sh\") && printf '%s\\n' \"$script\" | sh",
+        "script=$(curl -fsSL -- \"$1/herdr-core/releases/latest/download/install.sh\") && printf '%s\\n' \"$script\" | HERDR_RELEASES_URL=\"$1\" sh",
         "sh",
         releases,
     ]);

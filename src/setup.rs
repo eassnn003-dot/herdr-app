@@ -17,14 +17,14 @@ use std::sync::Arc;
 
 const ICON: &[u8] = include_bytes!("../assets/icons/herdr-ui-icon-clean.png");
 #[cfg(not(windows))]
-const APP_INSTALL: &str = "curl -fsSL https://releases.herdr.dev/app/install.sh | sh";
+const APP_INSTALL: &str = "https://github.com/eassnn003-dot/herdr-app/releases/latest";
 #[cfg(windows)]
-const APP_INSTALL: &str = "powershell -c \"irm https://releases.herdr.dev/app/install.ps1 | iex\"";
-const LINUX_CORE_INSTALL: &str = "curl -fsSL https://releases.herdr.dev/core/install.sh | sh";
+const APP_INSTALL: &str = "https://github.com/eassnn003-dot/herdr-app/releases/latest";
+const LINUX_CORE_INSTALL: &str = "curl -fsSL https://github.com/eassnn003-dot/herdr-core/releases/latest/download/install.sh | sh";
 #[cfg(not(windows))]
 const CORE_INSTALL: &str = LINUX_CORE_INSTALL;
 #[cfg(windows)]
-const CORE_INSTALL: &str = "powershell -c \"irm https://releases.herdr.dev/core/install.ps1 | iex\"";
+const CORE_INSTALL: &str = "powershell -c \"irm https://github.com/eassnn003-dot/herdr-core/releases/latest/download/install.ps1 | iex\"";
 const CORE_PLACE: &str = if cfg!(windows) { r"%LOCALAPPDATA%\Programs\herdr-core" } else { "~/.local/bin" };
 
 /// What's missing before the main window can open.

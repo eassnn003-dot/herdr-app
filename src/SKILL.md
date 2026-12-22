@@ -23,6 +23,11 @@ its terminals.
 `app.check_updates` checks for newer releases on demand, even when automatic
 checks are off. When Settings → Updates finds a version available, use
 `app.download_update` to stage it and `app.update` to restart into it.
+This fork checks and downloads APP and core releases only from the
+`eassnn003-dot` GitHub forks. Versions include `+fork.<run>.<attempt>` so
+custom rebuilds of the same upstream version are offered. A failed fork
+check never falls back to official releases. APP updates restart the window;
+core updates use the existing handoff to keep terminals running.
 Package-managed cores are checked but updated through their package manager.
 Dismiss a core update error with its × or `overlay.close {id:"core-update-error"}`;
 it stays dismissed until the error changes or the update recovers.

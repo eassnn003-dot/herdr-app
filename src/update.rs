@@ -1,16 +1,16 @@
 //! The app's own updates. An installed app (Linux: `~/.local/share/herdr-app`,
-//! macOS: `Herdr.app`) checks `releases.herdr.dev/app/latest.json` a little
+//! macOS: `Herdr.app`) checks this fork's GitHub Release manifest a little
 //! after it opens and every hour, downloads a newer build for this
 //! machine, checks its sha256 and unpacks it next to itself (`<install>.new`).
 //! The frame then shows "Restart"; the swap happens on restart or the next
 //! quit, or before opening the next window after a crash. The first start
 //! after a swap runs `hc update` for the core.
 //!
-//! A build from source never updates: only `scripts/package` (the release
-//! builds) sets `HERDR_APP_RELEASE`. `scripts/install-macos` makes a
+//! A development build does not update: release packaging and this fork's
+//! workflow set `HERDR_APP_RELEASE`. `scripts/install-macos` makes a
 //! Herdr.app too, so the install's shape alone can't tell.
 //!
-//! The core is checked on the same clock (`core/latest.json`): a newer core
+//! The core fork is checked on the same clock: a newer core
 //! of the same generation is offered (also applied after an app update), unless
 //! a package manager owns it. Within a generation a newer core only adds.
 
@@ -70,8 +70,13 @@ fn target() -> String {
     format!("{os}-{}", std::env::consts::ARCH)
 }
 
-fn releases() -> String {
-    std::env::var("HERDR_RELEASES_URL").unwrap_or_else(|_| "https://releases.herdr.dev".into())
+pub(crate) fn releases() -> String {
+    std::env::var("HERDR_RELEASES_URL").unwrap_or_else(|_| "https://github.com/eassnn003-dot".into()).trim_end_matches('/').into()
+}
+
+pub(crate) fn release_url(releases: &str, program: &str, version: Option<&str>, asset: &str) -> String {
+    let release = version.map_or_else(|| "latest/download".into(), |version| format!("download/custom-{version}"));
+    format!("{releases}/herdr-{program}/releases/{release}/{asset}")
 }
 /// The core the app runs, from its `server.status`, and a newer release waiting.
 #[derive(Clone, Default, serde::Serialize)]
@@ -319,7 +324,7 @@ impl Updater {
         let version = &release.version;
         // Notes are optional: a missing feed must never hold up the update.
         if !crate::update_notes::has(version)
-            && let Ok(text) = curl_text(&format!("{releases}/app/{version}/changelog.md"))
+            && let Ok(text) = curl_text(&release_url(releases, "app", Some(version), "changelog.md"))
             && allowed(&self.state.lock().unwrap())
         {
             crate::update_notes::cache(&text, manual);
@@ -449,18 +454,16 @@ struct CoreRelease {
 }
 
 fn latest_core(releases: &str) -> Result<CoreRelease, String> {
-    let text = curl_text(&format!("{releases}/core/latest.json"))?;
-    serde_json::from_str(&text).map_err(|e| format!("core/latest.json: {e}"))
+    let text = curl_text(&release_url(releases, "core", None, "manifest.json"))?;
+    serde_json::from_str(&text).map_err(|e| format!("core manifest: {e}"))
 }
 
 fn after_update_target<'a>(have: &str, latest: Option<&'a CoreRelease>, generation: u64, core_min: &'a str) -> Option<&'a str> {
     if newer("0.1.5", have) {
         return None;
     }
-    Some(match latest {
-        Some(latest) if latest.generation == Some(generation) && newer(&latest.version, have) => &latest.version,
-        _ => core_min,
-    })
+    latest.filter(|latest| latest.generation == Some(generation) && !newer(core_min, &latest.version) && newer(&latest.version, have))
+        .map(|latest| latest.version.as_str())
 }
 
 /// `hc update` (terminals keep running; the app reconnects when the core restarts).
@@ -502,8 +505,8 @@ struct AppRelease {
 }
 
 fn latest_app(releases: &str) -> Result<Option<AppRelease>, String> {
-    let path = "app/latest.json";
-    let text = curl_text(&format!("{releases}/{path}"))?;
+    let path = release_url(releases, "app", None, "manifest.json");
+    let text = curl_text(&path)?;
     let manifest: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
     let version = manifest["version"].as_str().ok_or(format!("{path}: no version"))?;
     if !newer(version, env!("CARGO_PKG_VERSION")) {
@@ -611,13 +614,16 @@ fn version_of(app: &Path) -> Option<String> {
 
 /// `a` is a later version than `b` (semver; `0.2.0-rc.1` comes before `0.2.0`).
 pub(crate) fn newer(a: &str, b: &str) -> bool {
-    fn parts(v: &str) -> (Vec<u64>, Option<&str>) {
+    fn parts(v: &str) -> (Vec<u64>, Option<&str>, Vec<u64>) {
+        let (v, build) = v.split_once('+').unwrap_or((v, ""));
         let (core, pre) = v.trim_start_matches('v').split_once('-').map_or((v.trim_start_matches('v'), None), |(c, p)| (c, Some(p)));
-        (core.split('.').map(|n| n.parse().unwrap_or(0)).collect(), pre)
+        let build = build.strip_prefix("fork.").map(|build| build.split('.').map(|n| n.parse().unwrap_or(0)).collect()).unwrap_or_default();
+        (core.split('.').map(|n| n.parse().unwrap_or(0)).collect(), pre, build)
     }
-    let ((ca, pa), (cb, pb)) = (parts(a), parts(b));
+    let ((ca, pa, ba), (cb, pb, bb)) = (parts(a), parts(b));
     match ca.cmp(&cb) {
         std::cmp::Ordering::Equal => match (pa, pb) {
+            (a, b) if a == b => ba > bb,
             (None, Some(_)) => true,
             (Some(x), Some(y)) => x > y,
             _ => false,
@@ -869,9 +875,8 @@ fn take_update_marker(path: &Path, automatic: bool) -> Option<bool> {
 
 /// The first start after an app update brings the core to the latest release
 /// of this app's generation (`hc update --version`, terminals kept). If the
-/// release check fails or offers another generation, keep the minimum pin.
-/// Cores before 0.1.5 lack `--version`: they keep their same-generation update
-/// path. A core a package manager owns is left alone.
+/// fork release check fails or offers another generation, leave the core alone.
+/// Cores before 0.1.5 and cores a package manager owns are left alone.
 pub fn after_update(connected: std::sync::Arc<crate::hc::Core>) {
     let Some(update_core) = take_update_marker(&marker(), automatic_updates()) else { return };
     #[cfg(windows)]
@@ -898,13 +903,13 @@ pub fn after_update(connected: std::sync::Arc<crate::hc::Core>) {
             }
             core.updating = true;
         }
-        let latest = latest_core(&releases()).map_err(|e| tracing::warn!("core release check after app update: {e}")).ok();
-        if !automatic_updates() {
-            CORE.lock().unwrap().updating = false;
-            return;
-        }
-        let target = after_update_target(have.trim_start_matches("hc "), latest.as_ref(), crate::hc::GENERATION, crate::hc::core_min());
-        let result = crate::core_bin::update_to(target);
+        let result = latest_core(&releases()).and_then(|latest| {
+            if !automatic_updates() { return Ok(have.clone()); }
+            match after_update_target(have.trim_start_matches("hc "), Some(&latest), crate::hc::GENERATION, crate::hc::core_min()) {
+                Some(target) => crate::core_bin::update_to(Some(target)),
+                None => Ok(have.clone()),
+            }
+        });
         let mut core = CORE.lock().unwrap();
         core.updating = false;
         match result {
@@ -1077,8 +1082,8 @@ mod tests {
                 }
                 seen.lock().unwrap().push(path.clone());
                 let (status, body): (&str, &[u8]) = match path.as_str() {
-                    "/app/latest.json" => ("200 OK", manifest.as_bytes()),
-                    "/core/latest.json" => ("200 OK", core_manifest.as_bytes()),
+                    "/herdr-app/releases/latest/download/manifest.json" => ("200 OK", manifest.as_bytes()),
+                    "/herdr-core/releases/latest/download/manifest.json" => ("200 OK", core_manifest.as_bytes()),
                     "/app.tar.gz" if std::mem::take(&mut fail_download) => ("503 Unavailable", &[]),
                     "/app.tar.gz" => ("200 OK", &archive),
                     _ => ("404 Not Found", &[]),
@@ -1103,14 +1108,14 @@ mod tests {
         check.join().unwrap();
         let request_paths = || std::mem::take(&mut *requests.lock().unwrap());
         assert_eq!(updater.check(Some(&root), true, &releases, true), EVERY);
-        assert_eq!(request_paths(), ["/app/latest.json", "/core/latest.json"]);
+        assert_eq!(request_paths(), ["/herdr-app/releases/latest/download/manifest.json", "/herdr-core/releases/latest/download/manifest.json"]);
         assert_eq!(core().ready.as_deref(), Some("99.0.0"));
         assert_eq!(updater.state.lock().unwrap().available(), Some("99.0.0"));
 
         updater.set_mode(UpdateMode::Notify);
         assert!(matches!(updater.next_action(Instant::now() + EVERY), Action::Check { manual: false }));
         assert_eq!(updater.check(Some(&root), true, &releases, false), EVERY);
-        assert_eq!(request_paths(), ["/app/latest.json", "/core/latest.json"]);
+        assert_eq!(request_paths(), ["/herdr-app/releases/latest/download/manifest.json", "/herdr-core/releases/latest/download/manifest.json"]);
         assert!(!beside(&root, ".new").exists());
 
         for succeeds in [false, true] {
@@ -1118,7 +1123,7 @@ mod tests {
             assert!(updater.state.lock().unwrap().downloading);
             let Action::Download(release) = updater.next_action(Instant::now() + EVERY) else { panic!("expected download") };
             assert_eq!(updater.stage(&root, &releases, release, true).is_ok(), succeeds);
-            assert_eq!(request_paths(), ["/app/99.0.0/changelog.md", "/app.tar.gz"]);
+            assert_eq!(request_paths(), ["/herdr-app/releases/download/custom-99.0.0/changelog.md", "/app.tar.gz"]);
             let state = updater.state.lock().unwrap();
             assert_eq!(state.error.is_none(), succeeds);
             assert!(!state.downloading);
@@ -1130,7 +1135,7 @@ mod tests {
         let auto = Updater::default();
         assert!(matches!(auto.next_action(Instant::now()), Action::Check { manual: false }));
         assert_eq!(auto.check(Some(&auto_root), true, &releases, false), EVERY);
-        assert_eq!(request_paths(), ["/app/latest.json", "/app/99.0.0/changelog.md", "/app.tar.gz", "/core/latest.json"]);
+        assert_eq!(request_paths(), ["/herdr-app/releases/latest/download/manifest.json", "/herdr-app/releases/download/custom-99.0.0/changelog.md", "/app.tar.gz", "/herdr-core/releases/latest/download/manifest.json"]);
         for root in [root, auto_root] {
             assert_eq!(staged_version(&root).as_deref(), Some("99.0.0"));
         }
@@ -1154,8 +1159,8 @@ mod tests {
         const CHILD: &str = "HERDR_TEST_MANAGED_CORE_UPDATE";
         if std::env::var_os(CHILD).is_none() {
             let root = std::env::temp_dir().join(format!("herdr-managed-release-{}", std::process::id()));
-            std::fs::create_dir_all(root.join("core")).unwrap();
-            std::fs::write(root.join("core/latest.json"), r#"{"version":"0.1.20","generation":1}"#).unwrap();
+            std::fs::create_dir_all(root.join("herdr-core/releases/latest/download")).unwrap();
+            std::fs::write(root.join("herdr-core/releases/latest/download/manifest.json"), r#"{"version":"0.1.20","generation":1}"#).unwrap();
             let output = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "update::tests::managed_cores_report_new_releases_without_running_updates", "--nocapture"])
                 .env(CHILD, "1")
@@ -1202,7 +1207,7 @@ mod tests {
                     stream.read_exact(&mut byte).unwrap();
                     request.push(byte[0]);
                 }
-                assert!(request.starts_with(b"GET /app/latest.json HTTP/1.1\r\n"));
+                assert!(request.starts_with(b"GET /herdr-app/releases/latest/download/manifest.json HTTP/1.1\r\n"));
                 if recover {
                     let body = format!(r#"{{"version":"{}"}}"#, env!("CARGO_PKG_VERSION"));
                     write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
@@ -1333,7 +1338,7 @@ mod tests {
     #[ignore = "downloads the current release; runs real codesign on isolated bundles"]
     fn macos_unpack_preserves_release_signature_and_prepares_dev_builds() {
         let version = env!("CARGO_PKG_VERSION");
-        let manifest: serde_json::Value = serde_json::from_str(&curl_text(&format!("{}/app/{version}/manifest.json", releases())).unwrap()).unwrap();
+        let manifest: serde_json::Value = serde_json::from_str(&curl_text(&format!("{}/herdr-app/releases/download/custom-{version}/manifest.json", releases())).unwrap()).unwrap();
         let work = std::env::temp_dir().join(format!("herdr-signature-test-{}", std::process::id()));
         let signed = work.join("signed");
         let reference = work.join("reference");
@@ -1387,20 +1392,87 @@ mod tests {
     }
 
     #[test]
+    fn fork_builds_compare_numerically_without_downgrading_upstream() {
+        assert!(newer("0.1.21+fork.10.1", "0.1.21+fork.9.9"));
+        assert!(newer("0.1.21+fork.10.2", "0.1.21+fork.10.1"));
+        assert!(newer("0.1.21+fork.1.1", "0.1.21"));
+        assert!(!newer("0.1.21", "0.1.21+fork.1.1"));
+        assert!(!newer("0.1.21+fork.10.1", "0.1.21+fork.10.1"));
+        assert!(!newer("0.1.20+fork.999.1", "0.1.21+fork.1.1"));
+        assert!(newer("0.1.22+fork.1.1", "0.1.21+fork.999.1"));
+    }
+
+    #[test]
+    fn fork_manifests_offer_a_new_build_of_the_same_upstream_version() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let upstream = env!("CARGO_PKG_VERSION").split('+').next().unwrap();
+        let version = format!("{upstream}+fork.{}.1", u64::MAX);
+        let asset = release_url(&base, "app", Some(&version), "herdr-app-windows-x86_64.tar.gz");
+        let manifest = serde_json::json!({
+            "version": version,
+            "generation": crate::hc::GENERATION,
+            "targets": { (target()): { "url": asset, "sha256": "abc" } },
+        }).to_string();
+        let server = std::thread::spawn(move || {
+            for expected in [
+                "/herdr-app/releases/latest/download/manifest.json",
+                "/herdr-core/releases/latest/download/manifest.json",
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(line.split_whitespace().nth(1), Some(expected));
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" { break; }
+                }
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{manifest}", manifest.len()).unwrap();
+            }
+        });
+        let app = latest_app(&base).unwrap().unwrap();
+        assert_eq!(app.version, version);
+        assert_eq!(app.url, asset);
+        assert_eq!(app.sha, "abc");
+        let core = latest_core(&base).unwrap();
+        assert_eq!(core.version, version);
+        assert_eq!(core.generation, Some(crate::hc::GENERATION));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn release_urls_use_each_fork_and_exact_build_tags() {
+        let base = "https://github.com/eassnn003-dot";
+        assert_eq!(release_url(base, "app", None, "manifest.json"),
+            "https://github.com/eassnn003-dot/herdr-app/releases/latest/download/manifest.json");
+        assert_eq!(release_url(base, "core", None, "manifest.json"),
+            "https://github.com/eassnn003-dot/herdr-core/releases/latest/download/manifest.json");
+        assert_eq!(release_url(base, "app", Some("0.1.21+fork.10.2"), "changelog.md"),
+            "https://github.com/eassnn003-dot/herdr-app/releases/download/custom-0.1.21+fork.10.2/changelog.md");
+    }
+
+    #[test]
     fn after_app_update_targets_latest_only_in_our_generation() {
         let release = |version: &str, generation| CoreRelease { version: version.into(), generation };
         let latest = release("0.1.13", Some(1));
         assert_eq!(after_update_target("0.1.12", Some(&latest), 1, "0.1.11"), Some("0.1.13"));
         for have in ["0.1.13", "0.1.14"] {
-            assert_eq!(after_update_target(have, Some(&latest), 1, "0.1.11"), Some("0.1.11"));
+            assert_eq!(after_update_target(have, Some(&latest), 1, "0.1.11"), None);
         }
         for latest in [None, Some(release("0.2.0", Some(2))), Some(release("0.1.13", None))] {
-            assert_eq!(after_update_target("0.1.12", latest.as_ref(), 1, "0.1.11"), Some("0.1.11"));
+            assert_eq!(after_update_target("0.1.12", latest.as_ref(), 1, "0.1.11"), None);
             assert_eq!(after_update_target("0.1.4", latest.as_ref(), 1, "0.1.11"), None);
         }
         assert_eq!(after_update_target("0.1.4", Some(&latest), 1, "0.1.11"), None);
         assert_eq!(after_update_target("0.1.5", Some(&latest), 1, "0.1.11"), Some("0.1.13"));
-        assert_eq!(after_update_target("0.1.5", None, 1, "0.1.11"), Some("0.1.11"));
+        assert_eq!(after_update_target("0.1.5", None, 1, "0.1.11"), None);
+        assert_eq!(after_update_target("0.1.5", Some(&release("0.1.10", Some(1))), 1, "0.1.11"), None);
     }
 
     #[test]

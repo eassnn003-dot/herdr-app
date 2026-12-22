@@ -103,10 +103,11 @@ jobs:
         if: steps.source.outputs.build == 'true'
         shell: pwsh
         run: |
-          $bin = "target/release/herdr-app.exe"
-          $actual = (& $bin --version).Trim()
-          if ($LASTEXITCODE -or $actual -ne "herdr-app $env:HERDR_CUSTOM_VERSION") { throw "binary version mismatch: $actual" }
+          $bin = (Resolve-Path "target/release/herdr-app.exe").Path
           New-Item -ItemType Directory -Force stage/herdr-app, dist | Out-Null
+          $probe = Start-Process -FilePath $bin -ArgumentList "--version" -Wait -PassThru -WindowStyle Hidden -RedirectStandardOutput "$PWD/dist/version.txt" -RedirectStandardError "$PWD/dist/version-error.txt"
+          $actual = [IO.File]::ReadAllText((Join-Path $PWD "dist/version.txt")).Trim()
+          if ($probe.ExitCode -ne 0 -or $actual -ne "herdr-app $env:HERDR_CUSTOM_VERSION") { throw "binary version mismatch: $actual" }
           Copy-Item $bin stage/herdr-app/herdr-app.exe
           Copy-Item assets/icons/herdr-ui-icon-clean.svg stage/herdr-app/herdr-app.svg
           Copy-Item LICENSE, THIRD-PARTY-NOTICES, distribution/uninstall.ps1 stage/herdr-app/

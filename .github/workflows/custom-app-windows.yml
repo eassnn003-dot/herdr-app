@@ -67,12 +67,34 @@ jobs:
         shell: bash
         run: git submodule update --init --depth 1
 
-      - name: Build without official updates
+      - name: Stamp custom build version
+        if: steps.source.outputs.build == 'true'
+        shell: pwsh
+        run: |
+          $cargo = Get-Content -Raw Cargo.toml
+          $upstream = [regex]::Match($cargo, '(?m)^version = "([^"]+)"').Groups[1].Value.Split('+')[0]
+          $version = "$upstream+fork.$env:GITHUB_RUN_ID.$env:GITHUB_RUN_ATTEMPT"
+          $cargo = [regex]::Replace($cargo, '(?m)(^version = ")[^"]+(")', ('${1}' + $version + '${2}'))
+          $lock = Get-Content -Raw Cargo.lock
+          $lock = [regex]::Replace($lock, '(?m)(^name = "herdr-app"\r?\nversion = ")[^"]+(")', ('${1}' + $version + '${2}'))
+          [IO.File]::WriteAllText((Join-Path $PWD 'Cargo.toml'), $cargo)
+          [IO.File]::WriteAllText((Join-Path $PWD 'Cargo.lock'), $lock)
+          "HERDR_CUSTOM_VERSION=$version" >> $env:GITHUB_ENV
+
+      - name: Test update behavior
         if: steps.source.outputs.build == 'true'
         shell: pwsh
         run: |
           $env:LIBCLANG_PATH = "C:/Program Files/LLVM/bin"
-          $env:HERDR_APP_RELEASE = $null
+          cargo test --release --locked -p herdr-app --bin herdr-app update::tests
+          if ($LASTEXITCODE) { throw "update tests failed" }
+
+      - name: Build with fork updates
+        if: steps.source.outputs.build == 'true'
+        shell: pwsh
+        run: |
+          $env:LIBCLANG_PATH = "C:/Program Files/LLVM/bin"
+          $env:HERDR_APP_RELEASE = "1"
           $env:HERDR_RELEASES_URL = $null
           cargo build --release --locked -p herdr-app
           if ($LASTEXITCODE) { throw "build failed" }
@@ -82,14 +104,21 @@ jobs:
         shell: pwsh
         run: |
           $bin = "target/release/herdr-app.exe"
-          & $bin --version
-          if ($LASTEXITCODE) { throw "binary does not run" }
-          New-Item -ItemType Directory -Force stage, dist | Out-Null
-          Copy-Item $bin stage/herdr-app.exe
-          Copy-Item assets/icons/herdr-ui-icon-clean.svg stage/herdr-app.svg
-          Copy-Item LICENSE, THIRD-PARTY-NOTICES, distribution/uninstall.ps1 stage/
-          tar -a -cf dist/herdr-app-windows-x86_64.zip -C stage herdr-app.exe herdr-app.svg LICENSE THIRD-PARTY-NOTICES uninstall.ps1
+          $actual = (& $bin --version).Trim()
+          if ($LASTEXITCODE -or $actual -ne "herdr-app $env:HERDR_CUSTOM_VERSION") { throw "binary version mismatch: $actual" }
+          New-Item -ItemType Directory -Force stage/herdr-app, dist | Out-Null
+          Copy-Item $bin stage/herdr-app/herdr-app.exe
+          Copy-Item assets/icons/herdr-ui-icon-clean.svg stage/herdr-app/herdr-app.svg
+          Copy-Item LICENSE, THIRD-PARTY-NOTICES, distribution/uninstall.ps1 stage/herdr-app/
+          tar -czf dist/herdr-app-windows-x86_64.tar.gz -C stage herdr-app
           if ($LASTEXITCODE) { throw "packaging failed" }
+          $version = $env:HERDR_CUSTOM_VERSION
+          $url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/custom-$version/herdr-app-windows-x86_64.tar.gz"
+          $sha = (Get-FileHash dist/herdr-app-windows-x86_64.tar.gz -Algorithm SHA256).Hash.ToLowerInvariant()
+          @{ version = $version; targets = @{ 'windows-x86_64' = @{ url = $url; sha256 = $sha } } } | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8 dist/manifest.json
+          Copy-Item CHANGELOG.md dist/changelog.md
+          git restore -- Cargo.toml Cargo.lock
+          if ($LASTEXITCODE) { throw "restoring source versions failed" }
 
       - name: Push tested upstream merge
         if: steps.source.outputs.merged == 'true'
@@ -103,9 +132,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BUILD_SHA: ${{ steps.source.outputs.sha }}
         run: |
-          $versionLine = Get-Content Cargo.toml | Select-String '^version = "([^" ]+)"$' | Select-Object -First 1
-          $version = $versionLine.Matches[0].Groups[1].Value
-          $tag = "custom-$version-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
-          $notes = "Source build without official app/core update checks. Source: $env:BUILD_SHA. Use the companion custom herdr-core release."
-          gh release create $tag dist/herdr-app-windows-x86_64.zip --repo $env:GITHUB_REPOSITORY --target $env:BUILD_SHA --title "herdr-app $version / local update channel" --notes $notes --latest
+          $version = $env:HERDR_CUSTOM_VERSION
+          $tag = "custom-$version"
+          $notes = "App and core update only from eassnn003-dot forks. Source: $env:BUILD_SHA. SHA256 is recorded in manifest.json."
+          gh release create $tag dist/herdr-app-windows-x86_64.tar.gz dist/manifest.json dist/changelog.md --repo $env:GITHUB_REPOSITORY --target $env:BUILD_SHA --title "herdr-app $version / fork updates" --notes $notes --draft
           if ($LASTEXITCODE) { throw "release failed" }
+          gh release edit $tag --repo $env:GITHUB_REPOSITORY --draft=false --latest
+          if ($LASTEXITCODE) { throw "publishing release failed" }

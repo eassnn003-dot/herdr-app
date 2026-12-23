@@ -87,6 +87,7 @@ jobs:
         run: |
           $env:LIBCLANG_PATH = "C:/Program Files/LLVM/bin"
           cargo test --release --locked -p herdr-app --bin herdr-app update::tests
+          cargo test --release --locked -p herdr-app --bin herdr-app hc::tests
           if ($LASTEXITCODE) { throw "update tests failed" }
 
       - name: Build with fork updates

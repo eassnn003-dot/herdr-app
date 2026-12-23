@@ -64,7 +64,6 @@ pub struct EventLines {
 pub struct Pushed {
     /// A layout document changed, or events were missed: read them again.
     pub docs: bool,
-    /// A terminal list changed.
     pub terminals: bool,
 }
 
@@ -250,7 +249,7 @@ impl RpcError {
 impl std::fmt::Display for RpcError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.0.get("message").and_then(Value::as_str).unwrap_or("core call failed"))?;
-        if let Some(hint) = self.0.pointer("/data/hint").and_then(Value::as_str) { write!(f, " ({hint})"); }
+        if let Some(hint) = self.0.pointer("/data/hint").and_then(Value::as_str) { write!(f, " ({hint})")?; }
         Ok(())
     }
 }
@@ -542,17 +541,60 @@ impl Core {
             .ok_or_else(|| anyhow!("terminal.run returned no address: {r}"))
     }
 
-    /// One subscription to the core's event stream (`events.subscribe`).
-    pub fn subscribe(&self, seq: u64) -> Result<Arc<Attached>> {
-        let mut params = json!({"seq": seq});
-        if self.hello.get("features").and_then(Value::as_array).is_some_and(|f| f.iter().any(|v| v == "size_control")) {
-            params["size_control"] = true;
+    /// One subscription includes local and forwarded remote events.
+    /// The event stream, and its snapshot (`seq`, `terminals`) to apply it to.
+    pub fn subscribe(&self) -> Result<(u32, async_channel::Receiver<Stream>, Value)> {
+        let result = self.call("events.subscribe", json!({}))?;
+        let channel = result["channel"].as_u64().ok_or_else(|| anyhow!("subscription returned no channel"))? as u32;
+        let (tx, rx) = async_channel::unbounded();
+        let mut r = self.routes.lock().unwrap();
+        for item in r.early.remove(&channel).unwrap_or_default() { let _ = tx.try_send(item); }
+        r.streams.insert(channel, tx);
+        drop(r);
+        self.credit(channel, 1024 * 1024);
+        Ok((channel, rx, result))
+    }
+
+    pub fn supports_size_control(&self) -> bool {
+        self.hello["features"].as_array().is_some_and(|features| features.iter().any(|f| f == "size_control"))
+    }
+
+    pub fn attach(&self, terminal: &str, cols: u16, rows: u16, display: Value, resumed: bool) -> Result<Attached> {
+        let size_control = self.supports_size_control();
+        let mut params = json!({"terminal": terminal, "cols": cols, "rows": rows, "history": 2000, "display": display});
+        if size_control {
+            params["size_control"] = true.into();
+            params["resumed"] = resumed.into();
         }
-        let (tx, rx) = async_channel::bounded(64);
-        let result = self.call("events.subscribe", params.clone())?;
-        let channel = result["channel"].as_u64().ok_or_else(|| anyhow!("events.subscribe returned no channel: {result}"))? as u32;
-        self.routes.lock().unwrap().streams.insert(channel, tx);
-        Ok(Arc::new(Attached { channel, stream: rx, terminal: result["terminal"].clone(), size_control: params["size_control"] == true && result["size_control"] == true }))
+        let channel_of = |result: &Value| {
+            result["channel"].as_u64().map(|ch| ch as u32).ok_or_else(|| anyhow!("attach returned no channel"))
+        };
+        let mut result = self.call("terminal.attach", params.clone())?;
+        let mut channel = channel_of(&result)?;
+        if size_control && resumed && result["size_control"] != true {
+            // The fallback paint may use another viewer's grid. Claim before
+            // replay and keep a viewer attached while making the switch.
+            params["resumed"] = false.into();
+            params["size_control"] = false.into();
+            let active = self.call("terminal.attach", params.clone());
+            self.detach(channel);
+            result = active?;
+            channel = channel_of(&result)?;
+        }
+        let (tx, rx) = async_channel::unbounded();
+        let mut r = self.routes.lock().unwrap();
+        let mut closed = r.closed;
+        for item in r.early.remove(&channel).unwrap_or_default() {
+            closed |= matches!(item, Stream::Closed(_));
+            let _ = tx.try_send(item);
+        }
+        if !closed {
+            r.streams.insert(channel, tx);
+        }
+        if !closed && self.hello["features"].as_array().is_some_and(|features| features.iter().any(|f| f == "automatic_input")) && result["automatic_input"] == true {
+            r.automatic_input.insert(channel);
+        }
+        Ok(Attached { channel, stream: rx, terminal: result["terminal"].clone(), size_control: params["size_control"] == true && result["size_control"] == true })
     }
 
     pub fn input(&self, channel: u32, bytes: &[u8]) {
@@ -694,7 +736,7 @@ mod tests {
         assert!(addresses(&lines).is_empty());
         let missed = format!("{}\n", json!({"method": "missed", "params": {"seq": 20, "terminals": [rec("t9")]}}));
         let got = lines.push(missed.as_bytes());
-        assert!(got.docs && got.terminals, "missed: everything again");
+        assert!(got.terminals && got.docs, "missed: everything again");
         assert_eq!(addresses(&lines), ["t9"]);
         assert!(lines.push(format!("{}\n", json!({"method": "event", "params": {"seq": 21, "type": "doc"}})).as_bytes()).docs);
     }
@@ -731,7 +773,7 @@ mod tests {
     #[test]
     fn a_seen_write_stays_known_under_a_later_lower_one() {
         let labels = |seq: u64, seen: &str| {
-            format!("{}\n", json!({"method": "event", "params": {"seq": seq, "type": "labels", "terminal": "t1", "data": {"labels": {"herdr.seen": seen}}}))
+            format!("{}\n", json!({"method": "event", "params": {"seq": seq, "type": "labels", "terminal": "t1", "data": {"labels": {"herdr.seen": seen}}}}))
         };
         let mut lines = EventLines::new(&json!({"seq": 1, "terminals": [{"address": "t1", "state": "live", "labels": {}}]}));
         assert_eq!(lines.take_seen(), (HashMap::new(), true), "a snapshot: can't tell");

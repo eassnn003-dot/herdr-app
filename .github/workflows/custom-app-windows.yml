@@ -19,10 +19,25 @@ jobs:
     if: github.repository == 'eassnn003-dot/herdr-app'
     runs-on: windows-2022
     timeout-minutes: 75
+    permissions:
+      contents: read
+    outputs:
+      build: ${{ steps.source.outputs.build }}
+      merged: ${{ steps.source.outputs.merged }}
+      sha: ${{ steps.source.outputs.sha }}
+      version: ${{ steps.version.outputs.version }}
     steps:
+      - name: Verify upstream sync token
+        shell: pwsh
+        env:
+          TOKEN_CONFIGURED: ${{ secrets.UPSTREAM_SYNC_TOKEN != '' }}
+        run: |
+          if ($env:TOKEN_CONFIGURED -ne 'true') { throw "Set repository secret UPSTREAM_SYNC_TOKEN with Contents and Workflows write permissions." }
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Merge upstream
         id: source
@@ -35,7 +50,7 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           before=$(git rev-parse HEAD)
           git fetch --no-tags https://github.com/herdrdev/herdr-app.git master
-          git merge --no-edit FETCH_HEAD
+          git merge --no-edit -m "Merge upstream master [skip ci]" FETCH_HEAD
           after=$(git rev-parse HEAD)
           merged=false
           build=false
@@ -68,6 +83,7 @@ jobs:
         run: git submodule update --init --depth 1
 
       - name: Stamp custom build version
+        id: version
         if: steps.source.outputs.build == 'true'
         shell: pwsh
         run: |
@@ -80,6 +96,7 @@ jobs:
           [IO.File]::WriteAllText((Join-Path $PWD 'Cargo.toml'), $cargo)
           [IO.File]::WriteAllText((Join-Path $PWD 'Cargo.lock'), $lock)
           "HERDR_CUSTOM_VERSION=$version" >> $env:GITHUB_ENV
+          "version=$version" >> $env:GITHUB_OUTPUT
 
       - name: Test update behavior
         if: steps.source.outputs.build == 'true'
@@ -122,17 +139,63 @@ jobs:
           git restore -- Cargo.toml Cargo.lock
           if ($LASTEXITCODE) { throw "restoring source versions failed" }
 
-      - name: Push tested upstream merge
+      - name: Bundle tested upstream merge
         if: steps.source.outputs.merged == 'true'
         shell: bash
-        run: git push origin HEAD:master
+        run: git bundle create dist/upstream.bundle "$GITHUB_SHA..HEAD"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: steps.source.outputs.build == 'true'
+        with:
+          name: tested-windows-release
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: windows
+    if: needs.windows.outputs.build == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: tested-windows-release
+          path: dist/
+
+      - name: Import tested upstream merge
+        if: needs.windows.outputs.merged == 'true'
+        shell: bash
+        env:
+          BUILD_SHA: ${{ needs.windows.outputs.sha }}
+        run: |
+          set -euo pipefail
+          git fetch dist/upstream.bundle HEAD
+          test "$(git rev-parse FETCH_HEAD)" = "$BUILD_SHA"
+
+      - name: Push tested upstream merge
+        if: needs.windows.outputs.merged == 'true'
+        shell: bash
+        env:
+          UPSTREAM_SYNC_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
+          BUILD_SHA: ${{ needs.windows.outputs.sha }}
+        run: |
+          git -c credential.helper= -c 'credential.helper=!f() { printf "username=x-access-token\npassword=%s\n" "$UPSTREAM_SYNC_TOKEN"; }; f' push origin "$BUILD_SHA:refs/heads/master"
 
       - name: Publish custom release
-        if: steps.source.outputs.build == 'true'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          BUILD_SHA: ${{ steps.source.outputs.sha }}
+          BUILD_SHA: ${{ needs.windows.outputs.sha }}
+          HERDR_CUSTOM_VERSION: ${{ needs.windows.outputs.version }}
         run: |
           $version = $env:HERDR_CUSTOM_VERSION
           $tag = "custom-$version"
